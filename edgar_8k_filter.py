@@ -1,38 +1,43 @@
 import gzip
 import json
 import os
+import re
 import time
 import urllib.request
+import xml.etree.ElementTree as ET
 
 TARGET_ITEMS = {"1.01", "2.01", "2.02", "8.01"}
-WATCHLIST = ["AAPL", "NVDA", "TSLA", "INFQ"]  # Swap in your tickers
 STATE_FILE = "seen_8k_accessions.json"
-DISCORD_WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL", "")  # Optional
+DISCORD_WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL", "")
 USER_AGENT = "CatalystScanner/1.0 (leonardopazvega@gmail.com)"
+
+# Optional noise filter for non-equity / credit / FHLB filers
+SKIP_NAME_PATTERNS = (
+    "federal home loan bank",
+    "private credit",
+    "bdc",
+    "mortgage trust",
+    "collateralized",
+)
 
 SEC_HEADERS = {
     "User-Agent": USER_AGENT,
     "Accept-Encoding": "gzip, deflate",
 }
 
+FEED_URL = (
+    "https://www.sec.gov/cgi-bin/browse-edgar"
+    "?action=getcurrent&type=8-K&owner=exclude&count=100&output=atom"
+)
 
-def fetch_json(url: str) -> dict:
+
+def fetch_bytes(url: str) -> bytes:
     req = urllib.request.Request(url, headers=SEC_HEADERS)
-    with urllib.request.urlopen(req, timeout=20) as resp:
+    with urllib.request.urlopen(req, timeout=25) as resp:
         raw = resp.read()
         if resp.headers.get("Content-Encoding") == "gzip":
             raw = gzip.decompress(raw)
-        return json.loads(raw.decode("utf-8"))
-
-
-def get_ticker_to_cik() -> dict[str, str]:
-    data = fetch_json("https://www.sec.gov/files/company_tickers.json")
-    mapping = {}
-    for row in data.values():
-        ticker = row["ticker"].upper()
-        cik_10 = str(row["cik_str"]).zfill(10)
-        mapping[ticker] = cik_10
-    return mapping
+        return raw
 
 
 def load_seen() -> set[str]:
@@ -44,13 +49,13 @@ def load_seen() -> set[str]:
 
 def save_seen(seen: set[str]) -> None:
     with open(STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump(sorted(seen), f, indent=2)
+        json.dump(sorted(seen)[-2000:], f, indent=2)
 
 
 def send_discord(message: str) -> None:
     if not DISCORD_WEBHOOK_URL:
         return
-    payload = json.dumps({"content": message}).encode("utf-8")
+    payload = json.dumps({"content": message[:1950]}).encode("utf-8")
     req = urllib.request.Request(
         DISCORD_WEBHOOK_URL,
         data=payload,
@@ -61,54 +66,70 @@ def send_discord(message: str) -> None:
         pass
 
 
-def check_watchlist() -> None:
-    ticker_map = get_ticker_to_cik()
-    time.sleep(0.2)
+def parse_feed() -> list[dict]:
+    xml_bytes = fetch_bytes(FEED_URL)
+    root = ET.fromstring(xml_bytes)
+    ns = {"atom": "http://www.w3.org/2005/Atom"}
+    entries = []
+
+    for entry in root.findall("atom:entry", ns):
+        title = (entry.findtext("atom:title", default="", namespaces=ns) or "").strip()
+        summary = (entry.findtext("atom:summary", default="", namespaces=ns) or "").strip()
+        updated = (entry.findtext("atom:updated", default="", namespaces=ns) or "").strip()
+        link_el = entry.find("atom:link", ns)
+        link = link_el.attrib.get("href", "") if link_el is not None else ""
+
+        # Extract accession number from id/link if present
+        entry_id = (entry.findtext("atom:id", default="", namespaces=ns) or "").strip()
+        acc_match = re.search(r"accession-number=([0-9-]+)", entry_id + " " + link)
+        accession = acc_match.group(1) if acc_match else entry_id
+
+        # Extract 8-K item codes like 1.01, 2.01, 2.02, 8.01 from summary
+        items = set(re.findall(r"\b(?:1\.01|2\.01|2\.02|8\.01)\b", summary))
+
+        entries.append(
+            {
+                "accession": accession,
+                "title": title,
+                "summary": summary,
+                "updated": updated,
+                "link": link,
+                "items": sorted(items),
+            }
+        )
+
+    return entries
+
+
+def check_market_wide() -> None:
     seen = load_seen()
     new_seen = set(seen)
+    entries = parse_feed()
 
-    for raw_ticker in WATCHLIST:
-        ticker = raw_ticker.upper()
-        cik_10 = ticker_map.get(ticker)
-        if not cik_10:
-            print(f"[skip] Ticker not found: {ticker}")
+    for row in entries:
+        acc = row["accession"]
+        if not acc or acc in seen:
             continue
 
-        sub = fetch_json(f"https://data.sec.gov/submissions/CIK{cik_10}.json")
-        recent = sub["filings"]["recent"]
-        company_name = sub.get("name", ticker)
+        title_lower = row["title"].lower()
+        if any(pat in title_lower for pat in SKIP_NAME_PATTERNS):
+            new_seen.add(acc)
+            continue
 
-        for i, form in enumerate(recent["form"]):
-            if form not in ("8-K", "8-K/A"):
-                continue
+        if not row["items"]:
+            continue
 
-            accession = recent["accessionNumber"][i]
-            if accession in seen:
-                continue
-
-            items = {str(x).strip() for x in recent["items"][i]}
-            matched = sorted(items & TARGET_ITEMS)
-            if not matched:
-                continue
-
-            filing_date = recent["filingDate"][i]
-            primary_doc = recent["primaryDocument"][i]
-            cik_no_zeros = str(int(cik_10))
-            acc_no_dashes = accession.replace("-", "")
-            url = f"https://www.sec.gov/Archives/edgar/data/{cik_no_zeros}/{acc_no_dashes}/{primary_doc}"
-
-            alert = (
-                f"**{ticker}** ({company_name}) | `{form}` | Items: **{', '.join(matched)}**\n"
-                f"Date: {filing_date} | <{url}>"
-            )
-            print(alert)
-            send_discord(alert)
-            new_seen.add(accession)
-
-        time.sleep(0.2)
+        alert = (
+            f"**{row['title']}** | Items: **{', '.join(row['items'])}**\n"
+            f"Time: {row['updated']} | <{row['link']}>"
+        )
+        print(alert)
+        send_discord(alert)
+        new_seen.add(acc)
+        time.sleep(0.25)
 
     save_seen(new_seen)
 
 
 if __name__ == "__main__":
-    check_watchlist()
+    check_market_wide()
