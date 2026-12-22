@@ -1,0 +1,35 @@
+name: SEC 8-K Scanner
+
+on:
+  schedule:
+    # Every 15 minutes during weekday market/premarket hours (UTC; adjust if needed)
+    - cron: "*/15 11-21 * * 1-5"
+  workflow_dispatch: # Lets you click "Run workflow" to test manually
+
+permissions:
+  contents: write
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run EDGAR 8-K filter
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: python edgar_8k_filter.py
+
+      - name: Save seen filings state
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f seen_8k_accessions.json || true
+          if ! git diff --cached --quiet; then
+            git commit -m "Update seen 8-K accessions"
+            git push
+          fi
