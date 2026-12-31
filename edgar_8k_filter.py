@@ -40,16 +40,16 @@ def fetch_bytes(url: str) -> bytes:
         return raw
 
 
-def load_seen() -> set[str]:
+def load_seen() -> dict[str, None]:
     if not os.path.exists(STATE_FILE):
-        return set()
+        return {}
     with open(STATE_FILE, "r", encoding="utf-8") as f:
-        return set(json.load(f))
+        return dict.fromkeys(json.load(f))  # keeps insertion order
 
 
-def save_seen(seen: set[str]) -> None:
+def save_seen(seen: dict[str, None]) -> None:
     with open(STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump(sorted(seen)[-2000:], f, indent=2)
+        json.dump(list(seen)[-2000:], f, indent=2)
 
 
 def send_discord(message: str) -> None:
@@ -84,8 +84,8 @@ def parse_feed() -> list[dict]:
         acc_match = re.search(r"accession-number=([0-9-]+)", entry_id + " " + link)
         accession = acc_match.group(1) if acc_match else entry_id
 
-        # Extract 8-K item codes like 1.01, 2.01, 2.02, 8.01 from summary
-        items = set(re.findall(r"\b(?:1\.01|2\.01|2\.02|8\.01)\b", summary))
+        # Extract 8-K item codes, only when preceded by "Item"
+        items = set(re.findall(r"Item\s+(1\.01|2\.01|2\.02|8\.01)\b", summary))
 
         entries.append(
             {
@@ -103,17 +103,17 @@ def parse_feed() -> list[dict]:
 
 def check_market_wide() -> None:
     seen = load_seen()
-    new_seen = set(seen)
+    new_seen = dict(seen)
     entries = parse_feed()
 
     for row in entries:
         acc = row["accession"]
-        if not acc or acc in seen:
+        if not acc or acc in new_seen:
             continue
 
         title_lower = row["title"].lower()
         if any(pat in title_lower for pat in SKIP_NAME_PATTERNS):
-            new_seen.add(acc)
+            new_seen[acc] = None
             continue
 
         if not row["items"]:
@@ -125,7 +125,8 @@ def check_market_wide() -> None:
         )
         print(alert)
         send_discord(alert)
-        new_seen.add(acc)
+        new_seen[acc] = None
+        save_seen(new_seen)
         time.sleep(0.25)
 
     save_seen(new_seen)
