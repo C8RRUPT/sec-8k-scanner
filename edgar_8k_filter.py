@@ -40,6 +40,30 @@ def fetch_bytes(url: str) -> bytes:
         return raw
 
 
+TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
+
+
+def load_tickers() -> dict[int, str]:
+    """Map CIK -> ticker. Returns {} if the lookup fails, so alerts still send."""
+    try:
+        data = json.loads(fetch_bytes(TICKERS_URL))
+        tickers: dict[int, str] = {}
+        for row in data.values():
+            # A company can have several tickers; keep the first one listed
+            tickers.setdefault(int(row["cik_str"]), row["ticker"])
+        return tickers
+    except Exception as exc:
+        print(f"Ticker lookup failed: {exc}")
+        return {}
+
+
+def find_ticker(title: str, tickers: dict[int, str]) -> str:
+    match = re.search(r"\((\d{10})\)", title)  # CIK in the feed title
+    if not match:
+        return "N/A"
+    return tickers.get(int(match.group(1)), "N/A")
+
+
 def load_seen() -> dict[str, None]:
     if not os.path.exists(STATE_FILE):
         return {}
@@ -105,6 +129,7 @@ def check_market_wide() -> None:
     seen = load_seen()
     new_seen = dict(seen)
     entries = parse_feed()
+    tickers = load_tickers()
 
     for row in entries:
         acc = row["accession"]
@@ -119,8 +144,9 @@ def check_market_wide() -> None:
         if not row["items"]:
             continue
 
+        ticker = find_ticker(row["title"], tickers)
         alert = (
-            f"**{row['title']}** | Items: **{', '.join(row['items'])}**\n"
+            f"**{ticker}** | **{row['title']}** | Items: **{', '.join(row['items'])}**\n"
             f"Time: {row['updated']} | <{row['link']}>"
         )
         print(alert)
