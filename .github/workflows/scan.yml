@@ -28,6 +28,7 @@ jobs:
       - name: Run EDGAR 8-K filter
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         run: python edgar_8k_filter.py
 
       - name: Save seen filings state
