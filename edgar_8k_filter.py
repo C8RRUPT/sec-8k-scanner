@@ -4,6 +4,7 @@ import json
 import os
 import re
 import time
+import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 
@@ -103,8 +104,18 @@ def send_discord(message: str) -> None:
         headers={"Content-Type": "application/json", "User-Agent": USER_AGENT},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=15):
-        pass
+    for attempt in range(5):
+        try:
+            with urllib.request.urlopen(req, timeout=15):
+                pass
+            time.sleep(2)  # stay under Discord's rate limit
+            return
+        except urllib.error.HTTPError as exc:
+            if exc.code != 429 or attempt == 4:
+                raise
+            wait = float(exc.headers.get("Retry-After") or 5)
+            print(f"Discord rate limit, waiting {wait}s")
+            time.sleep(wait + 1)
 
 
 def parse_feed() -> list[dict]:
@@ -234,7 +245,6 @@ def check_market_wide() -> None:
         send_discord(alert)
         new_seen[acc] = None
         save_seen(new_seen)
-        time.sleep(0.25)
 
     save_seen(new_seen)
 
